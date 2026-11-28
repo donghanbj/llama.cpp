@@ -5,6 +5,11 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <thread>
+
+// from this many tokens on, the PLE gather (a CPU split over the lazily read table) is ordered after the layers
+// before the PLE layer, so the CPU reads the rows while the GPU computes those layers
+static constexpr int64_t QWEN4EXP_PLE_OVERLAP_MIN_TOKENS = 64;
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -463,10 +468,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     }
 
     ggml_tensor * ple_emb = nullptr;
+    const bool ple_late = n_tokens >= QWEN4EXP_PLE_OVERLAP_MIN_TOKENS;
     if (hparams.ple_n_heads > 0) {
         ple_emb = build_inp_ple(mctx_hyb);
-        // make sure ple_emb and build_inp_embd are in the same graph split
-        ggml_build_forward_expand(gf, ple_emb);
+        if (!ple_late) {
+            // make sure ple_emb and build_inp_embd are in the same graph split
+            ggml_build_forward_expand(gf, ple_emb);
+        }
     }
 
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
@@ -499,6 +507,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
 
         if (hparams.is_ple(il)) {
+            if (ple_late) {
+                // the earlier layers come first in the graph, so they do not wait for the gather on the CPU
+                ggml_build_forward_expand(gf, res_hc);
+            }
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
 
@@ -1270,7 +1282,11 @@ class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
                         const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
-    virtual ~llm_graph_input_qwen4exp_ple() = default;
+    virtual ~llm_graph_input_qwen4exp_ple() {
+        if (prefetch_thread.joinable()) {
+            prefetch_thread.join();
+        }
+    }
 
     void set_input(const llama_ubatch * ubatch) override;
 
@@ -1288,6 +1304,10 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+
+    // rows being prefetched in the background, owned by the thread until it is joined
+    std::vector<int32_t> prefetch_idx;
+    std::thread          prefetch_thread;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1352,11 +1372,21 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     {
-        ggml_tensor * ple = model.per_layer_tok_embd;
+        const ggml_tensor * ple = model.per_layer_tok_embd;
 
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+        if (prefetch_thread.joinable()) {
+            prefetch_thread.join();
+        }
+        if (model.can_prefetch.count(ple)) {
+            if (n_tokens >= QWEN4EXP_PLE_OVERLAP_MIN_TOKENS) {
+                // madvise over tens of thousands of rows takes tens of ms, keep it off the thread that submits the graph
+                prefetch_idx = idx;
+                prefetch_thread = std::thread([this, ple]() {
+                    llama_prefetch_rows(ple, prefetch_idx.data(), prefetch_idx.size());
+                });
+            } else {
+                llama_prefetch_rows(ple, idx.data(), idx.size());
+            }
         }
     }
 
