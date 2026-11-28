@@ -1172,6 +1172,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     for (auto & kv : router_bf16) {
         ggml_cuda_device_free(kv.second, device);
     }
+    if (mmq_q8_1_buf != nullptr) {
+        ggml_cuda_device_free(mmq_q8_1_buf, device);
+    }
     if (moe_scratch != nullptr) {
         ggml_cuda_device_free(moe_scratch, device);
     }
@@ -6849,6 +6852,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_prepare_router_bf16(cuda_ctx, cgraph);
+    cuda_ctx->mmq_q8_1_dst = nullptr;
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
