@@ -1168,12 +1168,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
+    // prompt batches: the conv state is written back from the last columns after the GDN, so that the convolution and
+    // the norms of q and k follow their CONCAT directly (one kernel on CUDA)
+    ggml_tensor * conv_tail = nullptr;
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il);
+            conv_kernel_size - 1, conv_channels, il, /*split_tail =*/ n_seq_tokens >= 64, n_seq_tokens >= 64 ? &conv_tail : nullptr);
 
     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
+
+    if (n_seq_tokens >= 64) {
+        // prompt batches: the other inputs of the GDN first, so that the convolution, the norms of q and k and the GDN
+        // follow one another, which the CUDA backend computes in one kernel
+        ggml_build_forward_expand(gf, gate);
+        ggml_build_forward_expand(gf, beta);
+        ggml_build_forward_expand(gf, state);
+    }
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
     cb(conv_output_proper, "conv_output_raw", il);
@@ -1219,6 +1230,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(v_conv, "v_conv_predelta", il);
 
     ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+    if (conv_tail) {
+        build_conv_state_store(inp, conv_states_all, conv_tail, conv_kernel_size - 1, 0);
+    }
 
     ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
             ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
@@ -1412,7 +1426,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         ggml_tensor *        x,
         int64_t              state_cols,
         int64_t              channels,
-        int                  il) {
+        int                  il,
+        bool                 split_tail,
+        ggml_tensor **       tail) {
     const int64_t n_seqs    = ubatch.n_seqs;
     const int64_t row_total = conv_states_all->ne[0];
 
@@ -1428,9 +1444,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     ggml_tensor * state = ggml_reshape_3d(ctx0, rows, state_cols, channels, n_seqs);
     cb(state, "conv_state_at", il);
 
+    // the store reads the last state_cols + n_rs_seq columns; with tail_tokens columns of x after the state, all of them
+    // come from x, so a short concat of those gives the same values as the full one
+    const int64_t n_seq_tokens = x->ne[1];
+    const int64_t tail_tokens  = split_tail ? std::min<int64_t>(n_seq_tokens, state_cols + cparams.n_rs_seq) : n_seq_tokens;
+
     ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
 
-    build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
+    ggml_tensor * conv_tail = conv_input;
+    if (tail_tokens < n_seq_tokens) {
+        ggml_tensor * x_tail = ggml_view_3d(ctx0, x, x->ne[0], tail_tokens, n_seqs, x->nb[1], x->nb[2],
+                (n_seq_tokens - tail_tokens) * x->nb[1]);
+        conv_tail = ggml_concat(ctx0, state, ggml_transpose(ctx0, x_tail), 0);
+        cb(conv_tail, "conv_state_tail", il);
+    }
+
+    if (tail) {
+        *tail = conv_tail;
+    } else {
+        build_conv_state_store(inp, conv_states_all, conv_tail, state_cols, 0);
+    }
 
     return conv_input;
 }
