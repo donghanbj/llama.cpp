@@ -683,12 +683,14 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const float * s_d   = (const float *) src_state->data;
     float *       dst_d = (float *) dst->data;
 
-    // the state read in place through the row indices of the GET_ROWS that gathers it, see ggml_cuda_gdn_state_rows
+    // the state read in place in the cache of the GET_ROWS that gathers it (see ggml_cuda_gdn_state_rows), through the
+    // copy of its row index taken where it was skipped; otherwise the GET_ROWS ran and the gathered copy is read
     const int32_t * state_rows       = nullptr;
     int64_t         state_row_stride = 0;
-    if (const ggml_tensor * rows = ggml_cuda_gdn_state_rows(dst)) {
+    const ggml_tensor * rows = ggml_cuda_gdn_state_rows(dst);
+    if (const int32_t * row_idx = rows != nullptr ? ctx.state_row_index(rows) : nullptr) {
         s_d              = (const float *) rows->src[0]->data;
-        state_rows       = (const int32_t *) rows->src[1]->data;
+        state_rows       = row_idx;
         state_row_stride = rows->src[0]->nb[1] / sizeof(float);
     }
 

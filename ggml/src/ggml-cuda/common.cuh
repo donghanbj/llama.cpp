@@ -1472,6 +1472,21 @@ struct ggml_backend_cuda_context {
     // later MUL_MATs that ggml_cuda_try_dense_wmma_group computed with an earlier one of the same activations
     const ggml_tensor * dense_done[4]  = {};
 
+    // the row index of each recurrent state GET_ROWS of this graph that is skipped because a gated delta net or a
+    // convolution step reads the state in place, copied where the GET_ROWS would run: the graph allocator frees the
+    // index after its last reader, that GET_ROWS, so the in-place reader further on cannot read it
+    int32_t *                                                     state_row_idx_buf = nullptr;
+    std::vector<std::pair<const ggml_tensor *, const int32_t *>> state_row_idx;
+
+    const int32_t * state_row_index(const ggml_tensor * rows) const {
+        for (const auto & e : state_row_idx) {
+            if (e.first == rows) {
+                return e.second;
+            }
+        }
+        return nullptr;
+    }
+
     // the MMQ q8_1 copy (D4 layout) of the src1 at mmq_q8_1_data that a fused HC norm wrote for the MUL_MAT
     // mmq_q8_1_dst, until that MUL_MAT reads it or the next graph
     const ggml_tensor * mmq_q8_1_dst  = nullptr;

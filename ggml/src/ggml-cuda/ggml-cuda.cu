@@ -1193,6 +1193,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (mmq_q8_1_buf != nullptr) {
         ggml_cuda_device_free(mmq_q8_1_buf, device);
     }
+    if (state_row_idx_buf != nullptr) {
+        ggml_cuda_device_free(state_row_idx_buf, device);
+    }
     if (moe_scratch != nullptr) {
         ggml_cuda_device_free(moe_scratch, device);
     }
@@ -4078,6 +4081,22 @@ static bool ggml_cuda_gdn_state_rows_unused(const ggml_cgraph * cgraph, int i) {
     return n_reads == ggml_node_get_use_count(cgraph, i);
 }
 
+// Copies the row index of the recurrent state GET_ROWS rows, which is skipped, for its in-place reader (see
+// state_row_idx). False when all slots are taken: then the GET_ROWS runs and the reader takes the gathered copy.
+static bool ggml_cuda_keep_state_row_idx(ggml_backend_cuda_context & ctx, const ggml_tensor * rows) {
+    constexpr size_t n_max = 256;
+    if (ctx.state_row_idx.size() >= n_max) {
+        return false;
+    }
+    if (ctx.state_row_idx_buf == nullptr) {
+        CUDA_CHECK(ggml_cuda_device_malloc((void **) &ctx.state_row_idx_buf, n_max*sizeof(int32_t), ctx.device, true));
+    }
+    int32_t * idx = ctx.state_row_idx_buf + ctx.state_row_idx.size();
+    CUDA_CHECK(cudaMemcpyAsync(idx, rows->src[1]->data, sizeof(int32_t), cudaMemcpyDeviceToDevice, ctx.stream()));
+    ctx.state_row_idx.emplace_back(rows, idx);
+    return true;
+}
+
 // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
 // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
 static int ggml_cuda_try_gdn_cache_fusion(
@@ -6192,7 +6211,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_CONCAT && cuda_ctx->conv_done_node == nullptr) {
         const int conv_idx = ggml_cuda_conv_step_fusion(cgraph, i);
-        if (conv_idx > i) {
+        // the state is read in place only through the index copied at its skipped GET_ROWS
+        const int32_t * row_idx = conv_idx > i ? cuda_ctx->state_row_index(node->src[0]->view_src) : nullptr;
+        if (row_idx != nullptr) {
             ggml_tensor * state_out = cgraph->nodes[i + 2];
             ggml_tensor * silu      = cgraph->nodes[conv_idx + 1];
             cuda_ctx->q8_1_cache.invalidate(state_out);
@@ -6206,7 +6227,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
                 cuda_ctx->conv_norm_done[k] = norm[k];
             }
-            ggml_cuda_op_ssm_conv_step(*cuda_ctx, node->src[0]->view_src, node->src[1]->view_src,
+            ggml_cuda_op_ssm_conv_step(*cuda_ctx, node->src[0]->view_src, row_idx, node->src[1]->view_src,
                 cgraph->nodes[conv_idx]->src[1], state_out, silu, norm, norm_scale);
             cuda_ctx->conv_done_node = cgraph->nodes[conv_idx];
             return 3;
@@ -7405,6 +7426,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             cuda_ctx->conv_done_node = nullptr;
             cuda_ctx->conv_norm_done[0] = nullptr;
             cuda_ctx->conv_norm_done[1] = nullptr;
+            cuda_ctx->state_row_idx.clear();
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -7457,7 +7479,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                if (ggml_cuda_gdn_state_rows_unused(cgraph, i) || ggml_cuda_conv_state_rows_unused(cgraph, i)) {
+                if ((ggml_cuda_gdn_state_rows_unused(cgraph, i) || ggml_cuda_conv_state_rows_unused(cgraph, i)) &&
+                        ggml_cuda_keep_state_row_idx(*cuda_ctx, node)) {
                     continue;
                 }
 

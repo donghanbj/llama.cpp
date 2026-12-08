@@ -404,8 +404,8 @@ static __global__ void ssm_conv_step_f32(const float * __restrict__ cache, const
     }
 }
 
-void ggml_cuda_op_ssm_conv_step(ggml_backend_cuda_context & ctx, const ggml_tensor * state_rows, const ggml_tensor * x,
-                                const ggml_tensor * conv_w, ggml_tensor * state_out, ggml_tensor * dst,
+void ggml_cuda_op_ssm_conv_step(ggml_backend_cuda_context & ctx, const ggml_tensor * state_rows, const int32_t * row_idx,
+                                const ggml_tensor * x, const ggml_tensor * conv_w, ggml_tensor * state_out, ggml_tensor * dst,
                                 const ggml_tensor * const * norm, const ggml_tensor * const * norm_scale) {
     const int d_conv     = conv_w->ne[0];
     const int n_channels = conv_w->ne[1];
@@ -430,7 +430,7 @@ void ggml_cuda_op_ssm_conv_step(ggml_backend_cuda_context & ctx, const ggml_tens
 
     auto kernel = has_norm ? ssm_conv_step_f32<4, true> : ssm_conv_step_f32<4, false>;
     kernel<<<(n_channels + threads - 1) / threads, threads, 0, ctx.stream()>>>(
-        (const float *) state_rows->src[0]->data, (const int32_t *) state_rows->src[1]->data,
+        (const float *) state_rows->src[0]->data, row_idx,
         state_rows->src[0]->nb[1] / sizeof(float), (const float *) x->data, (const float *) conv_w->data, nullptr,
         (float *) state_out->data, (float *) dst->data, n_channels, args);
 }
